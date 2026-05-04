@@ -1,0 +1,13 @@
+order_date,customer,product,revenue,quantity,region
+2025-01-04,Acme Co,Analytics Pro,1200,2,Midwest
+2025-01-18,Northwind,Data Sync,850,1,West
+2025-02-03,Acme Co,Analytics Pro,1600,3,Midwest
+2025-02-14,Globex,Workflow Hub,2100,4,East
+2025-03-08,Northwind,Data Sync,740,1,West
+2025-03-19,Globex,Workflow Hub,1800,3,East
+2025-04-05,Initech,Analytics Pro,900,1,South
+2025-04-22,Acme Co,Data Sync,680,1,Midwest
+2025-05-11,Globex,Workflow Hub,1500,3,East
+2025-05-28,Initech,Data Sync,560,1,South
+2025-06-06,Acme Co,Analytics Pro,1300,2,Midwest
+2025-06-21,Northwind,Workflow Hub,1900,3,West
