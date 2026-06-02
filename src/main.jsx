@@ -256,10 +256,10 @@ function App() {
   }
 
   const examples = [
-    "Show total sales by month",
-    "Which customers spent the most?",
-    "Find products with declining revenue",
-    "Show the top 20 rows from the largest table",
+    "How many rows are in this table?",
+    "Show the first 20 rows",
+    "What columns are available?",
+    "Summarize this table",
   ];
 
   return (
@@ -501,7 +501,8 @@ function App() {
                 result ? (
                   <div className="space-y-4">
                     <p className="rounded-md bg-zinc-100 px-3 py-2 text-sm text-zinc-700">{result.explanation}</p>
-                    <ResultTable rows={result.rows} columns={result.columns} />
+                    <ScalarAnswer rows={result.rows} columns={result.columns} />
+                    {!isScalarResult(result.rows, result.columns) && <ResultTable rows={result.rows} columns={result.columns} />}
                   </div>
                 ) : (
                   <Welcome />
@@ -780,6 +781,17 @@ function ContextPanel({
   );
 }
 
+function ScalarAnswer({ rows, columns }) {
+  if (!isScalarResult(rows, columns)) return null;
+  const column = columns[0];
+  return (
+    <div className="rounded-md border border-teal-200 bg-teal-50 p-4">
+      <p className="text-sm font-medium text-teal-800">{formatLabel(column)}</p>
+      <p className="mt-1 text-3xl font-semibold text-teal-950">{String(rows[0][column] ?? "")}</p>
+    </div>
+  );
+}
+
 function ResultTable({ rows, columns }) {
   if (!rows.length) return <EmptyLine text="The query ran successfully but returned no rows." />;
 
@@ -957,6 +969,7 @@ function Welcome() {
 }
 
 function pickChartConfig(rows, requestedKind) {
+  if (requestedKind === "table" || isScalarResult(rows, Object.keys(rows[0] ?? {}))) return null;
   if (!rows.length) return null;
   const columns = Object.keys(rows[0]);
   const numericColumns = columns.filter((key) => typeof rows[0][key] === "number");
@@ -965,6 +978,14 @@ function pickChartConfig(rows, requestedKind) {
   if (!labelKey || !valueKey) return null;
   const kind = requestedKind && requestedKind !== "table" ? requestedKind : /month|date|week|year/i.test(labelKey) ? "line" : "bar";
   return { labelKey, valueKey, kind };
+}
+
+function isScalarResult(rows, columns) {
+  return rows.length === 1 && columns.length === 1;
+}
+
+function formatLabel(value) {
+  return String(value).replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
 function pickDefaultModel(status) {

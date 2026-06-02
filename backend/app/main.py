@@ -412,14 +412,7 @@ def generate_ai_response(connection: dict[str, Any], question: str, llm_model: s
     try:
         return generate_ai_response_with_ollama(connection, question, llm_model, row_limit)
     except Exception:
-        sql = generate_sql_fallback(connection, question, row_limit)
-        return {
-            "sql": sql,
-            "explanation": "Generated with the local fallback because the selected model did not return usable JSON.",
-            "chart_type": infer_chart_type_from_sql(sql),
-            "rewritten_question": question,
-            "steps": ["Identify relevant columns", "Generate a read-only aggregate query", "Apply row limit"],
-        }
+        return generate_fallback_ai_response(connection, question, row_limit)
 
 
 def generate_ai_response_with_ollama(connection: dict[str, Any], question: str, llm_model: str, row_limit: int) -> dict[str, str]:
@@ -473,6 +466,7 @@ The JSON must match this shape exactly:
 The query must be read-only. Use SELECT or WITH ... SELECT only.
 Never use DROP, DELETE, UPDATE, INSERT, ALTER, CREATE, TRUNCATE, PRAGMA, ATTACH, DETACH, COPY, GRANT, or REVOKE.
 Limit results to {row_limit} rows unless the user asks for fewer.
+If the answer is a single number, count, status, or small lookup, set chart_type to "table".
 
 ### Database schema:
 {schema}
@@ -546,6 +540,32 @@ def parse_ai_json(content: str) -> dict[str, str]:
     }
 
 
+def generate_fallback_ai_response(connection: dict[str, Any], question: str, row_limit: int) -> dict[str, Any]:
+    sql = generate_sql_fallback(connection, question, row_limit)
+    lowered = question.lower()
+    if "count(*)" in sql.lower() or "row_count" in sql.lower():
+        explanation = "Counts the rows in the selected table."
+        chart_type = "table"
+        steps = ["Identify the requested table", "Count all rows", "Return a single numeric answer"]
+    elif "select *" in sql.lower():
+        explanation = "Returns rows from the selected table using the configured row limit."
+        chart_type = "table"
+        steps = ["Identify the selected table", "Return rows with a limit"]
+    else:
+        explanation = "Generated a read-only SQL query from the prompt."
+        chart_type = infer_chart_type_from_sql(sql)
+        steps = ["Identify relevant columns", "Generate a read-only query", "Apply row limit"]
+    if "previous sql:" in lowered:
+        explanation = "Applies the follow-up request to the previous query."
+    return {
+        "sql": sql,
+        "explanation": explanation,
+        "chart_type": chart_type,
+        "rewritten_question": question,
+        "steps": steps,
+    }
+
+
 def generate_sql_fallback(connection: dict[str, Any], question: str, row_limit: int = MAX_RESULT_ROWS) -> str:
     previous_sql_match = re.search(r"Previous SQL:\s*(.*?)\nFollow-up request:\s*(.*)", question, flags=re.I | re.S)
     if previous_sql_match:
@@ -557,6 +577,8 @@ def generate_sql_fallback(connection: dict[str, Any], question: str, row_limit: 
             return re.sub(r"\s+LIMIT\s+\d+\s*$", "", previous_sql, flags=re.I).rstrip(";") + f" LIMIT {limit}"
 
     first_table = connection["schema"][0]
+    requested_table = choose_table_for_question(connection, question) or first_table["name"]
+    first_table = next((item for item in connection["schema"] if item["name"] == requested_table), first_table)
     table = first_table["name"]
     columns = [column["name"] for column in first_table["columns"]]
     lowered = question.lower()
@@ -566,6 +588,10 @@ def generate_sql_fallback(connection: dict[str, Any], question: str, row_limit: 
     date = choose_column(columns, ["date", "month", "created", "order", "timestamp"])
     quote = '"' if connection["dialect"] == "sqlite" else '"'
 
+    if is_row_count_question(lowered):
+        return f'SELECT COUNT(*) AS row_count FROM {quote}{table}{quote}'
+    if is_simple_table_lookup(lowered):
+        return f'SELECT * FROM {quote}{table}{quote} LIMIT {min(row_limit, 50)}'
     if "month" in lowered and amount and date:
         month_expr = f"strftime('%Y-%m', {quote}{date}{quote})" if connection["dialect"] == "sqlite" else f"to_char(date_trunc('month', {quote}{date}{quote}), 'YYYY-MM')"
         return f"""
@@ -612,6 +638,32 @@ ORDER BY revenue DESC
 LIMIT {min(row_limit, 25)}
 """.strip()
     return f'SELECT * FROM {quote}{table}{quote} LIMIT {min(row_limit, 50)}'
+
+
+def is_row_count_question(lowered_question: str) -> bool:
+    return bool(
+        re.search(r"\b(how many|count|number of)\b", lowered_question)
+        and re.search(r"\b(rows|records|entries|items)\b", lowered_question)
+    )
+
+
+def is_simple_table_lookup(lowered_question: str) -> bool:
+    return bool(re.search(r"\b(show|list|display|get|select)\b", lowered_question) and re.search(r"\b(rows|records|entries)\b", lowered_question))
+
+
+def choose_table_for_question(connection: dict[str, Any], question: str) -> str | None:
+    lowered = question.lower()
+    table_names = [table["name"] for table in connection["schema"]]
+    for table_name in table_names:
+        table_lower = table_name.lower()
+        if re.search(rf"\b{re.escape(table_lower)}\b", lowered):
+            return table_name
+        spaced = table_lower.replace("_", " ")
+        if spaced != table_lower and re.search(rf"\b{re.escape(spaced)}\b", lowered):
+            return table_name
+    if len(table_names) == 1:
+        return table_names[0]
+    return None
 
 
 def choose_column(columns: list[str], hints: list[str]) -> str | None:
@@ -832,6 +884,8 @@ Question:
 
 
 def normalize_chart_type(chart_type: Any, rows: list[dict[str, Any]]) -> str:
+    if is_scalar_result(rows):
+        return "table"
     value = str(chart_type or "").lower().strip()
     if value in {"bar", "line", "pie", "scatter", "table"}:
         return value
@@ -842,6 +896,8 @@ def normalize_chart_type(chart_type: Any, rows: list[dict[str, Any]]) -> str:
 
 def infer_chart_type_from_rows(rows: list[dict[str, Any]]) -> str:
     if not rows:
+        return "table"
+    if is_scalar_result(rows):
         return "table"
     columns = list(rows[0].keys())
     numeric_count = sum(1 for column in columns if isinstance(rows[0].get(column), (int, float)))
@@ -855,11 +911,17 @@ def infer_chart_type_from_rows(rows: list[dict[str, Any]]) -> str:
 
 
 def infer_chart_type_from_sql(sql: str) -> str:
+    if re.search(r"count\s*\(\s*\*\s*\)|\bas\s+row_count\b", sql, re.I):
+        return "table"
     if re.search(r"month|date_trunc|strftime", sql, re.I):
         return "line"
     if re.search(r"group by", sql, re.I):
         return "bar"
     return "table"
+
+
+def is_scalar_result(rows: list[dict[str, Any]]) -> bool:
+    return len(rows) == 1 and len(rows[0]) == 1
 
 
 def normalize_sql(sql: str) -> str:
