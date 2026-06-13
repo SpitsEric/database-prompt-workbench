@@ -58,6 +58,7 @@ class QueryRequest(BaseModel):
     llm_model: str | None = None
     allowed_tables: list[str] | None = None
     safe_mode: bool = True
+    enable_chart: bool = False
     row_limit: int = 500
     timeout_seconds: int = 10
 
@@ -169,13 +170,15 @@ async def upload_csv(file: UploadFile = File(...)) -> dict[str, Any]:
     df.columns = [normalize_column(column) for column in df.columns]
     engine = create_engine(f"sqlite:///{db_path}")
     df.to_sql(table_name, engine, if_exists="replace", index=False)
+    schema = inspect_database(engine)
+    engine.dispose()
 
     connection = register_connection(
         name=file.filename,
         source_type="csv",
         db_url=f"sqlite:///{db_path}",
         dialect="sqlite",
-        schema=inspect_database(engine),
+        schema=schema,
     )
     return public_connection(connection)
 
@@ -192,7 +195,7 @@ def query_database(request: QueryRequest) -> dict[str, Any]:
     timeout_seconds = clamp_int(request.timeout_seconds, 1, 60)
 
     contextual_question = build_followup_question(connection, request.question)
-    ai = generate_ai_response(scoped_connection, contextual_question, llm_model, row_limit)
+    ai = generate_ai_response(scoped_connection, contextual_question, llm_model, row_limit, request.enable_chart)
     sql = ai["sql"]
     was_corrected = False
     failed_sql = None
@@ -203,7 +206,7 @@ def query_database(request: QueryRequest) -> dict[str, Any]:
     except Exception as exc:
         failed_sql = sql
         correction_error = str(exc)
-        ai = correct_sql(scoped_connection, request.question, sql, str(exc), llm_model, row_limit)
+        ai = correct_sql(scoped_connection, request.question, sql, str(exc), llm_model, row_limit, request.enable_chart)
         sql = ai["sql"]
         validate_select_sql(sql, scoped_connection, request.safe_mode)
         rows = run_sql(connection, sql, row_limit, timeout_seconds)
@@ -225,7 +228,8 @@ def query_database(request: QueryRequest) -> dict[str, Any]:
         "optimization_note": optimize_query_note(sql),
         "follow_up_question": suggest_follow_up(request.question, connection["schema"]),
         "llm_model": llm_model,
-        "chart_type": normalize_chart_type(ai.get("chart_type"), rows),
+        "chart_type": normalize_chart_type(ai.get("chart_type"), rows) if request.enable_chart else "table",
+        "chart_enabled": request.enable_chart,
         "safe_mode": request.safe_mode,
         "row_limit": row_limit,
         "timeout_seconds": timeout_seconds,
@@ -278,7 +282,7 @@ def evaluate_connection(request: EvalRequest) -> dict[str, Any]:
         error = None
         passed = False
         try:
-            ai = generate_ai_response(scoped_connection, case["question"], llm_model, 100)
+            ai = generate_ai_response(scoped_connection, case["question"], llm_model, 100, enable_chart=False)
             generated = ai["sql"]
             validate_select_sql(generated, scoped_connection, request.safe_mode)
             normalized = normalize_sql(generated)
@@ -405,18 +409,30 @@ def clamp_int(value: int, minimum: int, maximum: int) -> int:
 
 
 def generate_sql(connection: dict[str, Any], question: str, llm_model: str) -> str:
-    return generate_ai_response(connection, question, llm_model, MAX_RESULT_ROWS)["sql"]
+    return generate_ai_response(connection, question, llm_model, MAX_RESULT_ROWS, enable_chart=False)["sql"]
 
 
-def generate_ai_response(connection: dict[str, Any], question: str, llm_model: str, row_limit: int) -> dict[str, str]:
+def generate_ai_response(
+    connection: dict[str, Any],
+    question: str,
+    llm_model: str,
+    row_limit: int,
+    enable_chart: bool = False,
+) -> dict[str, str]:
     try:
-        return generate_ai_response_with_ollama(connection, question, llm_model, row_limit)
+        return generate_ai_response_with_ollama(connection, question, llm_model, row_limit, enable_chart)
     except Exception:
         return generate_fallback_ai_response(connection, question, row_limit)
 
 
-def generate_ai_response_with_ollama(connection: dict[str, Any], question: str, llm_model: str, row_limit: int) -> dict[str, str]:
-    prompt = build_sql_prompt(connection, question, error=None, failed_sql=None, row_limit=row_limit)
+def generate_ai_response_with_ollama(
+    connection: dict[str, Any],
+    question: str,
+    llm_model: str,
+    row_limit: int,
+    enable_chart: bool,
+) -> dict[str, str]:
+    prompt = build_sql_prompt(connection, question, error=None, failed_sql=None, row_limit=row_limit, enable_chart=enable_chart)
     response = httpx.post(
         f"{OLLAMA_URL}/api/chat",
         json={
@@ -445,6 +461,7 @@ def build_sql_prompt(
     error: str | None,
     failed_sql: str | None,
     row_limit: int,
+    enable_chart: bool,
 ) -> str:
     schema = schema_to_ddl(connection["schema"], connection["dialect"])
     context = context_to_prompt(connection.get("context", {}))
@@ -467,6 +484,9 @@ The query must be read-only. Use SELECT or WITH ... SELECT only.
 Never use DROP, DELETE, UPDATE, INSERT, ALTER, CREATE, TRUNCATE, PRAGMA, ATTACH, DETACH, COPY, GRANT, or REVOKE.
 Limit results to {row_limit} rows unless the user asks for fewer.
 If the answer is a single number, count, status, or small lookup, set chart_type to "table".
+Charts requested: {"yes" if enable_chart else "no"}. If charts are not requested, set chart_type to "table".
+For row-filter prompts such as "customers where email ends in .biz" or "phone numbers end with 9", return matching records with a WHERE clause. Do not aggregate unless the user asks for totals, counts, ranking, or grouping.
+Use case-insensitive matching for text filters by wrapping the column and literal with LOWER(). For phone-like values, compare the text form of the column.
 
 ### Database schema:
 {schema}
@@ -580,7 +600,8 @@ def generate_sql_fallback(connection: dict[str, Any], question: str, row_limit: 
     requested_table = choose_table_for_question(connection, question) or first_table["name"]
     first_table = next((item for item in connection["schema"] if item["name"] == requested_table), first_table)
     table = first_table["name"]
-    columns = [column["name"] for column in first_table["columns"]]
+    table_columns = first_table["columns"]
+    columns = [column["name"] for column in table_columns]
     lowered = question.lower()
     amount = choose_column(columns, ["sales", "revenue", "amount", "total", "price", "spend"])
     customer = choose_column(columns, ["customer", "client", "buyer", "account"])
@@ -590,6 +611,9 @@ def generate_sql_fallback(connection: dict[str, Any], question: str, row_limit: 
 
     if is_row_count_question(lowered):
         return f'SELECT COUNT(*) AS row_count FROM {quote}{table}{quote}'
+    filter_sql = build_filter_sql(connection, table, table_columns, question, row_limit)
+    if filter_sql:
+        return filter_sql
     if is_simple_table_lookup(lowered):
         return f'SELECT * FROM {quote}{table}{quote} LIMIT {min(row_limit, 50)}'
     if "month" in lowered and amount and date:
@@ -651,6 +675,185 @@ def is_simple_table_lookup(lowered_question: str) -> bool:
     return bool(re.search(r"\b(show|list|display|get|select)\b", lowered_question) and re.search(r"\b(rows|records|entries)\b", lowered_question))
 
 
+def build_filter_sql(
+    connection: dict[str, Any],
+    table: str,
+    columns: list[dict[str, Any]],
+    question: str,
+    row_limit: int,
+) -> str | None:
+    column_names = [column["name"] for column in columns]
+    filter_request = extract_numeric_filter(columns, question)
+    if not filter_request:
+        filter_request = extract_text_filter(column_names, question)
+    if not filter_request:
+        return None
+
+    quote = '"' if connection["dialect"] == "sqlite" else '"'
+    filter_columns = filter_request["columns"]
+    operator = filter_request["operator"]
+    value = filter_request["value"]
+
+    if filter_request["kind"] == "numeric":
+        predicates = [numeric_predicate(quote, column, operator, value) for column in filter_columns]
+    else:
+        predicates = [text_predicate(quote, column, operator, value) for column in filter_columns]
+
+    joiner = " OR " if len(predicates) > 1 else ""
+    predicate = joiner.join(f"({predicate})" for predicate in predicates) if len(predicates) > 1 else predicates[0]
+    return f"SELECT * FROM {quote}{table}{quote} WHERE {predicate} LIMIT {min(row_limit, 500)}"
+
+
+def text_predicate(quote: str, column: str, operator: str, value: str) -> str:
+    expression = f"LOWER(CAST({quote}{column}{quote} AS TEXT))"
+    if operator == "ends":
+        pattern = f"%{value}"
+        return f"{expression} LIKE LOWER('{escape_sql_literal(pattern)}')"
+    if operator == "starts":
+        pattern = f"{value}%"
+        return f"{expression} LIKE LOWER('{escape_sql_literal(pattern)}')"
+    if operator == "contains":
+        pattern = f"%{value}%"
+        return f"{expression} LIKE LOWER('{escape_sql_literal(pattern)}')"
+    if operator == "not_equals":
+        return f"{expression} <> LOWER('{escape_sql_literal(value)}')"
+    return f"{expression} = LOWER('{escape_sql_literal(value)}')"
+
+
+def numeric_predicate(quote: str, column: str, operator: str, value: str) -> str:
+    expression = f"{quote}{column}{quote}"
+    if operator == "greater":
+        return f"{expression} > {value}"
+    if operator == "greater_equal":
+        return f"{expression} >= {value}"
+    if operator == "less":
+        return f"{expression} < {value}"
+    if operator == "less_equal":
+        return f"{expression} <= {value}"
+    if operator == "between":
+        low, high = value.split(",", 1)
+        return f"{expression} BETWEEN {low} AND {high}"
+    if operator == "not_equals":
+        return f"{expression} <> {value}"
+    return f"{expression} = {value}"
+
+
+def extract_text_filter(columns: list[str], question: str) -> dict[str, Any] | None:
+    value_pattern = r"(?:'([^']+)'|\"([^\"]+)\"|`([^`]+)`|(?:a|an|the)\s+([^\s,?]+)|([^\s,?]+))"
+    patterns = [
+        ("ends", rf"(?P<field>.+?)\s+(?:ends?|ending)\s+(?:in|with)\s+{value_pattern}"),
+        ("starts", rf"(?P<field>.+?)\s+(?:starts?|beginning|begins?)\s+with\s+{value_pattern}"),
+        ("contains", rf"(?P<field>.+?)\s+(?:contains?|includes?|has|have)\s+{value_pattern}"),
+        ("not_equals", rf"(?P<field>.+?)\s+(?:is\s+not|does\s+not\s+equal|not\s+equal\s+to|!=|<>)\s+{value_pattern}"),
+        ("equals", rf"(?P<field>.+?)\s+(?:is|equals?|equal\s+to|=)\s+{value_pattern}"),
+    ]
+    normalized_question = normalize_phrase(question)
+    for operator, pattern in patterns:
+        match = re.search(pattern, normalized_question, flags=re.I)
+        if match:
+            filter_columns = choose_filter_columns(columns, match.group("field"))
+            value = clean_filter_value(next((group for group in match.groups()[1:] if group), ""))
+            if filter_columns and value:
+                return {"kind": "text", "columns": filter_columns, "operator": operator, "value": value}
+    return None
+
+
+def extract_numeric_filter(columns: list[dict[str, Any]], question: str) -> dict[str, Any] | None:
+    numeric_columns = [column["name"] for column in columns if is_numeric_column(column)]
+    if not numeric_columns:
+        return None
+    number = r"(-?\d+(?:\.\d+)?)"
+    patterns = [
+        ("between", rf"(?P<field>.+?)\s+between\s+{number}\s+and\s+{number}"),
+        ("greater_equal", rf"(?P<field>.+?)\s+(?:at\s+least|greater\s+than\s+or\s+equal\s+to|more\s+than\s+or\s+equal\s+to|>=)\s+{number}"),
+        ("less_equal", rf"(?P<field>.+?)\s+(?:at\s+most|less\s+than\s+or\s+equal\s+to|no\s+more\s+than|<=)\s+{number}"),
+        ("greater", rf"(?P<field>.+?)\s+(?:greater\s+than|more\s+than|over|above|>)\s+{number}"),
+        ("less", rf"(?P<field>.+?)\s+(?:less\s+than|under|below|<)\s+{number}"),
+        ("not_equals", rf"(?P<field>.+?)\s+(?:is\s+not|does\s+not\s+equal|not\s+equal\s+to|!=|<>)\s+{number}"),
+        ("equals", rf"(?P<field>.+?)\s+(?:is|equals?|equal\s+to|=)\s+{number}"),
+    ]
+    normalized_question = normalize_phrase(question)
+    for operator, pattern in patterns:
+        match = re.search(pattern, normalized_question, flags=re.I)
+        if match:
+            filter_columns = choose_filter_columns(numeric_columns, match.group("field"))
+            if not filter_columns:
+                continue
+            numbers = [group for group in match.groups()[1:] if group is not None]
+            value = ",".join(numbers) if operator == "between" else numbers[-1]
+            return {"kind": "numeric", "columns": filter_columns, "operator": operator, "value": value}
+    return None
+
+
+def choose_filter_columns(columns: list[str], phrase: str) -> list[str]:
+    normalized = normalize_phrase(phrase)
+    matches = []
+    for column in columns:
+        for alias in column_aliases(column):
+            pattern = rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])"
+            for match in re.finditer(pattern, normalized):
+                matches.append((match.start(), len(alias), alias, column))
+    if not matches:
+        return []
+    matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    best_position, _, best_alias, best_column = matches[0]
+    group = semantic_group(best_column, best_alias)
+    if group:
+        grouped = [column for column in columns if semantic_group(column, "") == group]
+        if grouped:
+            return grouped
+    return [column for position, _, _, column in matches if position == best_position] or [best_column]
+
+
+def column_aliases(column: str) -> set[str]:
+    normalized = normalize_phrase(column)
+    compact = normalized.replace(" ", "")
+    aliases = {normalized, compact}
+    if normalized.endswith("s"):
+        aliases.add(normalized[:-1])
+    if "email" in normalized:
+        aliases.update({"email", "emails", "email address", "email addresses"})
+    if "phone" in normalized:
+        aliases.update({"phone", "phones", "phone number", "phone numbers"})
+    if "first name" in normalized:
+        aliases.update({"first name", "firstname"})
+    if "last name" in normalized:
+        aliases.update({"last name", "lastname", "surname"})
+    if "customer" in normalized:
+        aliases.update({"customer id", "customer identifier"})
+    if "subscription" in normalized and "date" in normalized:
+        aliases.update({"subscription date", "subscribed date"})
+    return {alias for alias in aliases if alias}
+
+
+def semantic_group(column: str, alias: str) -> str | None:
+    normalized = normalize_phrase(column)
+    if "phone" in normalized or alias in {"phone", "phones", "phone number", "phone numbers"}:
+        return "phone"
+    if "email" in normalized or alias in {"email", "emails", "email address", "email addresses"}:
+        return "email"
+    return None
+
+
+def is_numeric_column(column: dict[str, Any]) -> bool:
+    column_type = str(column.get("type", "")).lower()
+    return any(token in column_type for token in ("int", "real", "float", "double", "numeric", "decimal"))
+
+
+def normalize_phrase(value: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9_.]+", " ", value.lower().replace("_", " "))).strip()
+
+
+def clean_filter_value(value: str) -> str:
+    cleaned = value.strip().strip("'\"`")
+    cleaned = re.sub(r"^(?:a|an|the)\s+", "", cleaned, flags=re.I).strip()
+    return cleaned.rstrip("?!")
+
+
+def escape_sql_literal(value: str) -> str:
+    return value.replace("'", "''")
+
+
 def choose_table_for_question(connection: dict[str, Any], question: str) -> str | None:
     lowered = question.lower()
     table_names = [table["name"] for table in connection["schema"]]
@@ -676,13 +879,20 @@ def choose_column(columns: list[str], hints: list[str]) -> str | None:
 
 def validate_select_sql(sql: str, connection: dict[str, Any], safe_mode: bool = True) -> None:
     clean_sql = sql.strip()
+    if not clean_sql:
+        raise ValueError("SQL cannot be empty.")
+    if re.search(r"(--|/\*|\*/)", clean_sql):
+        raise ValueError("SQL comments are not allowed in generated queries.")
     if ";" in clean_sql.rstrip(";"):
         raise ValueError("Only one SQL statement is allowed.")
-    parsed = sqlglot.parse_one(clean_sql, read=connection["dialect"])
+    statements = sqlglot.parse(clean_sql, read=connection["dialect"])
+    if len(statements) != 1 or statements[0] is None:
+        raise ValueError("Only one SQL statement is allowed.")
+    parsed = statements[0]
     if safe_mode and parsed.key.upper() != "SELECT":
         raise ValueError("Only SELECT queries are allowed.")
     forbidden = re.compile(
-        r"\b(drop|delete|update|insert|alter|pragma|attach|detach|replace|create|truncate|copy|grant|revoke)\b",
+        r"\b(drop|delete|update|insert|alter|pragma|attach|detach|replace|create|truncate|copy|grant|revoke|merge|call|execute|exec|vacuum|analyze|load_extension)\b",
         re.I,
     )
     if safe_mode and forbidden.search(clean_sql):
@@ -696,17 +906,20 @@ def validate_select_sql(sql: str, connection: dict[str, Any], safe_mode: bool = 
 
 def run_sql(connection: dict[str, Any], sql: str, row_limit: int, timeout_seconds: int) -> list[dict[str, Any]]:
     engine = create_engine(connection["db_url"])
-    with engine.connect() as db:
-        if connection["dialect"] == "sqlite":
-            raw = db.connection.driver_connection
-            raw.set_authorizer(sqlite_authorizer)
-            started = time.monotonic()
-            raw.set_progress_handler(lambda: 1 if time.monotonic() - started > timeout_seconds else 0, 1000)
-        elif connection["dialect"] == "postgres":
-            db.execute(text(f"SET LOCAL statement_timeout = {timeout_seconds * 1000}"))
-        result = db.execute(text(sql))
-        rows = result.mappings().fetchmany(row_limit)
-        return [dict(row) for row in rows]
+    try:
+        with engine.connect() as db:
+            if connection["dialect"] == "sqlite":
+                raw = db.connection.driver_connection
+                raw.set_authorizer(sqlite_authorizer)
+                started = time.monotonic()
+                raw.set_progress_handler(lambda: 1 if time.monotonic() - started > timeout_seconds else 0, 1000)
+            elif connection["dialect"] == "postgres":
+                db.execute(text(f"SET LOCAL statement_timeout = {timeout_seconds * 1000}"))
+            result = db.execute(text(sql))
+            rows = result.mappings().fetchmany(row_limit)
+            return [dict(row) for row in rows]
+    finally:
+        engine.dispose()
 
 
 def sqlite_authorizer(action: int, arg1: str | None, arg2: str | None, dbname: str | None, source: str | None) -> int:
@@ -725,9 +938,17 @@ def correct_sql(
     error: str,
     llm_model: str,
     row_limit: int,
+    enable_chart: bool = False,
 ) -> dict[str, str]:
     try:
-        prompt = build_sql_prompt(connection, question, error=error, failed_sql=failed_sql, row_limit=row_limit)
+        prompt = build_sql_prompt(
+            connection,
+            question,
+            error=error,
+            failed_sql=failed_sql,
+            row_limit=row_limit,
+            enable_chart=enable_chart,
+        )
         response = httpx.post(
             f"{OLLAMA_URL}/api/chat",
             json={
@@ -814,6 +1035,7 @@ def build_followup_question(connection: dict[str, Any], question: str) -> str:
 
 
 def explain_query_plan(connection: dict[str, Any], sql: str) -> dict[str, Any]:
+    engine = None
     try:
         engine = create_engine(connection["db_url"])
         with engine.connect() as db:
@@ -833,6 +1055,9 @@ def explain_query_plan(connection: dict[str, Any], sql: str) -> dict[str, Any]:
             return {"estimated_cost": "see plan", "rows_scanned": "see plan", "warnings": warnings, "details": details}
     except Exception as exc:
         return {"estimated_cost": "unknown", "rows_scanned": "unknown", "warnings": [str(exc)], "details": []}
+    finally:
+        if engine is not None:
+            engine.dispose()
 
 
 def select_tables_fallback(connection: dict[str, Any], question: str) -> list[str]:

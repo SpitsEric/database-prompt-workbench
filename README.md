@@ -1,6 +1,6 @@
 # Database Prompt Workbench
 
-AI-assisted SQL exploration for real databases. Connect SQLite or PostgreSQL, ask a question in plain English, let a local open-source LLM generate SQL, validate it, run it safely, and inspect the result as a table or chart.
+AI-assisted SQL exploration for real databases. Connect SQLite or PostgreSQL, ask a question in plain English, let a local open-source LLM generate SQL, validate it, run it safely, and inspect the result as a direct answer or table. Charts are optional and only generated when the chart toggle is enabled.
 
 This project is designed as a practical natural-language-to-SQL workbench, with production-minded features such as schema scoping, safe query mode, query timeouts, query-plan warnings, follow-up context, and an accuracy dashboard.
 
@@ -14,7 +14,8 @@ This project is designed as a practical natural-language-to-SQL workbench, with 
 - Validate generated SQL before execution
 - Block destructive statements such as `DROP`, `DELETE`, `UPDATE`, `INSERT`, and `ALTER`
 - Configure row limits and query timeouts
-- Inspect generated SQL, explanation, table results, and charts
+- Inspect generated SQL, explanation, scalar answers, and table results
+- Enable charts only when visual output is useful
 - Auto-fix failed SQL by sending the error and schema back to the model
 - Preserve follow-up context for prompts like "only show top 5"
 - Run sample evaluations and view pass/fail accuracy
@@ -56,6 +57,8 @@ The backend asks the model to return structured JSON:
 ```
 
 Structured output makes responses easier to validate, display, repair, and test.
+
+Chart generation is opt-in. When charts are disabled, the backend forces `chart_type` to `table` even if the model suggests a chart.
 
 ### Query Plan Awareness
 
@@ -254,6 +257,8 @@ The repository includes a sample sales CSV:
 Upload it with the "Quick demo CSV" button and try:
 
 ```text
+How many rows are in uploaded_data?
+Show the first 20 rows
 Show total sales by month
 Which customers spent the most?
 Find products with declining revenue
@@ -279,12 +284,29 @@ The app is designed to run generated SQL defensively:
 
 - Safe query mode defaults to on
 - Only `SELECT` and `WITH ... SELECT` style queries are allowed
-- Destructive keywords are blocked
+- Destructive keywords such as `DROP`, `DELETE`, `UPDATE`, `INSERT`, and `ALTER` are blocked
 - Multiple statements are blocked
+- SQL comments are blocked to reduce prompt-injection and stacked-statement hiding tricks
 - Queries are restricted to visible/selected schema tables
 - SQLite execution uses an authorizer
 - Query row limits are enforced
 - Query timeout controls are exposed in the UI
+
+The app follows common SQL injection prevention principles: generated SQL is parsed before execution, users can scope which tables the model can read, SQLite uses a read-only authorizer, and production deployments should still use least-privilege database credentials.
+
+## Tests
+
+Run backend security and behavior tests:
+
+```powershell
+.\.venv\Scripts\python -m unittest backend.test_app
+```
+
+Run the frontend production build:
+
+```powershell
+npm run build
+```
 
 This is still a local developer project, not a hardened production gateway. Do not connect it to sensitive production databases without adding authentication, secrets management, audit logging, network controls, and least-privilege database credentials.
 

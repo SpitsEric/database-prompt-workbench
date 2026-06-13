@@ -49,6 +49,7 @@ function App() {
   const [selectedModel, setSelectedModel] = useState("sqlcoder");
   const [selectedTables, setSelectedTables] = useState([]);
   const [safeMode, setSafeMode] = useState(true);
+  const [chartsEnabled, setChartsEnabled] = useState(false);
   const [rowLimit, setRowLimit] = useState(500);
   const [timeoutSeconds, setTimeoutSeconds] = useState(10);
   const [columnDescriptions, setColumnDescriptions] = useState({});
@@ -59,7 +60,7 @@ function App() {
   const [connectionName, setConnectionName] = useState("Local database");
   const [sqlitePath, setSqlitePath] = useState("");
   const [postgresUrl, setPostgresUrl] = useState("");
-  const [question, setQuestion] = useState("Show me total sales by month");
+  const [question, setQuestion] = useState("How many rows are in this table?");
   const [result, setResult] = useState(null);
   const [history, setHistory] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -82,6 +83,12 @@ function App() {
       })
       .catch(() => setLlmStatus({ available: false, model: "sqlcoder" }));
   }, []);
+
+  useEffect(() => {
+    if (!chartsEnabled && activeTab === "chart") {
+      setActiveTab("results");
+    }
+  }, [chartsEnabled, activeTab]);
 
   async function connectDatabase(event) {
     event.preventDefault();
@@ -162,6 +169,7 @@ function App() {
           llm_model: selectedModel,
           allowed_tables: selectedTables,
           safe_mode: safeMode,
+          enable_chart: chartsEnabled,
           row_limit: Number(rowLimit),
           timeout_seconds: Number(timeoutSeconds),
         }),
@@ -368,6 +376,13 @@ function App() {
                     <span className="font-medium">Safe query mode</span>
                     <input type="checkbox" checked={safeMode} onChange={(event) => setSafeMode(event.target.checked)} />
                   </label>
+                  <label className="flex items-center justify-between gap-3 text-sm">
+                    <span>
+                      <span className="block font-medium">Enable charts</span>
+                      <span className="block text-xs text-zinc-500">Off keeps responses focused on SQL and tables.</span>
+                    </span>
+                    <input type="checkbox" checked={chartsEnabled} onChange={(event) => setChartsEnabled(event.target.checked)} />
+                  </label>
                   <label className="block text-sm font-medium text-zinc-700">
                     Row limit
                     <input
@@ -479,9 +494,11 @@ function App() {
               <TabButton active={activeTab === "results"} onClick={() => setActiveTab("results")} icon={<Table2 size={17} />}>
                 Results
               </TabButton>
-              <TabButton active={activeTab === "chart"} onClick={() => setActiveTab("chart")} icon={<BarChart3 size={17} />}>
-                Chart
-              </TabButton>
+              {chartsEnabled && (
+                <TabButton active={activeTab === "chart"} onClick={() => setActiveTab("chart")} icon={<BarChart3 size={17} />}>
+                  Chart
+                </TabButton>
+              )}
               <TabButton active={activeTab === "sql"} onClick={() => setActiveTab("sql")} icon={<Sparkles size={17} />}>
                 SQL
               </TabButton>
@@ -509,7 +526,7 @@ function App() {
                 )
               )}
 
-              {activeTab === "chart" && (
+              {chartsEnabled && activeTab === "chart" && (
                 result && result.rows.length && chartConfig ? (
                   <div className="h-[420px]">
                     <ResponsiveContainer width="100%" height="100%">
